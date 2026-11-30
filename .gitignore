@@ -8,7 +8,7 @@ venv/
 *.egg-info/
 .pytest_cache/
 
-# Environment & Secrets (TUYỆT ĐỐI KHÔNG COMMIT LÊN GITHUB)
+# Environment & Secrets 
 .env
 .env*
 !.env.example
