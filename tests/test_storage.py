@@ -1,8 +1,16 @@
-"""Unit tests cho module tạo, đọc dữ liệu và Resilience Log."""
+"""Unit tests cho module tạo, đọc dữ liệu, auto-sync và Resilience Log."""
 import pandas as pd
 import numpy as np
 from src.data.generator import generate_sample_session_data
-from src.data.storage import load_market_data, audit_data_resilience, load_market_data_with_audit
+from src.data.storage import (
+    load_market_data,
+    audit_data_resilience,
+    load_market_data_with_audit,
+    get_real_data_fingerprint,
+    load_all_real_sessions,
+    sync_latest_sessions,
+)
+from src.app.components import get_market_session_status
 
 
 def test_generate_sample_session_data():
@@ -45,3 +53,51 @@ def test_load_market_data_with_audit():
     assert not df_clean.empty
     assert is_real is False
     assert audit["total_clean_rows"] == len(df_clean)
+
+
+def test_real_data_fingerprint_and_dynamic_load(tmp_path, monkeypatch):
+    import src.data.storage as storage_mod
+
+    monkeypatch.setattr(storage_mod, "REAL_DATA_DIR", tmp_path)
+    assert get_real_data_fingerprint() == ()
+    assert load_all_real_sessions().empty
+
+    df1 = pd.DataFrame({
+        "timestamp": ["2026-11-27 09:30:00", "2026-11-27 13:30:00"],
+        "session_date": ["2026-11-27", "2026-11-27"],
+        "underlying_price": [1750.0, 1752.0],
+        "futures_price": [1751.0, 1753.0],
+    })
+    df2 = pd.DataFrame({
+        "timestamp": ["2026-11-30 09:15:00", "2026-11-27 13:30:00"],
+        "session_date": ["2026-11-30", "2026-11-27"],
+        "underlying_price": [1760.0, 1752.5],
+        "futures_price": [1761.0, 1753.5],
+    })
+    df1.to_parquet(tmp_path / "part1.parquet", index=False)
+    df2.to_parquet(tmp_path / "part2.parquet", index=False)
+
+    fp = get_real_data_fingerprint()
+    assert len(fp) == 2
+
+    merged = load_all_real_sessions()
+    assert len(merged) == 3
+    assert str(merged["timestamp_vn"].dt.tz) == "Asia/Ho_Chi_Minh"
+    assert merged["timestamp_vn"].is_monotonic_increasing
+
+
+def test_sync_latest_sessions_offline_safe(tmp_path, monkeypatch):
+    import src.data.storage as storage_mod
+
+    monkeypatch.setattr(storage_mod, "REAL_DATA_DIR", tmp_path)
+    res = sync_latest_sessions(force=False)
+    assert res["status"] in {"offline_fallback", "synced", "up_to_date"}
+    assert "source" in res
+    assert "message" in res
+
+
+def test_get_market_session_status():
+    ts = pd.Timestamp("2026-11-30 14:45:00", tz="Asia/Ho_Chi_Minh")
+    status = get_market_session_status(latest_ts=ts, is_live_connected=False)
+    assert "30/11 14:45 ICT" in status["label"]
+    assert status["color"] in {"#16a34a", "#d97706", "#64748b"}

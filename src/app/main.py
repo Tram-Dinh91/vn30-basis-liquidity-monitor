@@ -13,8 +13,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import streamlit as st
 import pandas as pd
-import numpy as np
-from datetime import datetime
+from datetime import datetime, time as dt_time
 import pytz
 
 from src.config import (
@@ -24,10 +23,12 @@ from src.config import (
     Z_SCORE_THRESHOLD,
     OBI_EXTREME_THRESHOLD,
     LOOKBACK_WINDOW_DAYS,
-    SPREAD_SHOCK_PERCENTILE,
 )
-from src.data.storage import load_market_data_with_audit, get_available_sources
-from src.data.ssi_client import sync_latest_ssi_data
+from src.data.storage import (
+    load_market_data_with_audit,
+    get_real_data_fingerprint,
+    sync_latest_sessions,
+)
 from src.data.cross_check import cross_check_sources
 from src.neo_api.client import NeoApiClient, parse_neo_quotes_to_tick
 from src.finance.basis import (
@@ -46,6 +47,7 @@ from src.analytics.metrics import (
     evaluate_out_of_sample_signals,
 )
 from src.app.components import (
+    get_market_session_status,
     render_regime_banner,
     render_kpi_cards,
     render_basis_chart,
@@ -65,60 +67,77 @@ st.set_page_config(
 vn_tz = pytz.timezone(TIMEZONE)
 now_vn = datetime.now(vn_tz)
 
-# 2. Sidebar - Cấu hình Nguồn Dữ liệu & Tham số
-st.sidebar.image("https://neoinvest.vpbanks.com.vn/favicon.ico", width=40)
-st.sidebar.title("Bảng Điều Khiển")
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_cached_market_data(source_mode: str, fingerprint: tuple, api_disconnects: int = 0):
+    """Đọc dữ liệu có cache-busting dựa trên chữ ký file thực tế trong data/real/."""
+    return load_market_data_with_audit(
+        source=source_mode,
+        api_disconnects=api_disconnects,
+    )
+
+
+# Tự động đồng bộ phiên mới nhất 1 lần khi mở phiên làm việc Web
+if "auto_synced" not in st.session_state:
+    st.session_state["sync_info"] = sync_latest_sessions(force=False)
+    st.session_state["auto_synced"] = True
+
+# 2. Sidebar - Bộ lọc & Tham số Phân tích (Gọn, chuẩn FinTech Terminal)
+st.sidebar.title("🎛️ Bộ Điều Khiển Terminal")
 st.sidebar.markdown("---")
 
-available_sources = get_available_sources() + ["Trực tiếp (NEO API Live)"]
-app_mode = st.sidebar.radio(
-    "Chế độ Nguồn Dữ liệu:",
-    available_sources,
+st.sidebar.markdown("### 📅 Chế độ Xem Phiên")
+session_view_mode = st.sidebar.selectbox(
+    "Phạm vi phiên:",
+    ["Phiên gần nhất", "5 phiên gần nhất", "Tất cả phiên đã lưu", "Chọn ngày cụ thể"],
     index=0,
-    help="Ưu tiên NEO API làm hạ tầng cốt lõi; hỗ trợ dữ liệu thật SSI FastConnect và 10 phiên mô phỏng kiểm chứng.",
 )
-
-if st.sidebar.button("🔄 Cập nhật Dữ liệu Mới nhất (SSI API)", use_container_width=True):
-    with st.spinner("Đang kết nối SSI FastConnect v3 (nguồn bổ trợ) & lưu trữ phiên mới..."):
-        sync_res = sync_latest_ssi_data(days=7)
-        if sync_res.get("success"):
-            st.sidebar.success(f"Đã cập nhật {sync_res['total_sessions']} phiên ({sync_res['end_date']})!")
-            st.rerun()
-        else:
-            st.sidebar.error(f"Lỗi đồng bộ: {sync_res.get('error')}")
 
 st.sidebar.markdown("### ⚙️ Tham số Phân tích")
 z_thresh = st.sidebar.slider("Ngưỡng Z-score Cực trị (σ)", 1.5, 3.0, Z_SCORE_THRESHOLD, 0.1)
 obi_thresh = st.sidebar.slider("Ngưỡng Mất cân bằng OBI", 0.4, 0.8, OBI_EXTREME_THRESHOLD, 0.05)
 window_size = st.sidebar.slider("Cửa sổ Trượt (Quan sát)", 10, 60, LOOKBACK_WINDOW_DAYS, 5)
 spread_shock_thresh = st.sidebar.slider("Ngưỡng Sốc Spread (%)", 0.03, 0.20, 0.08, 0.01)
+default_sim_qty = st.sidebar.select_slider(
+    "Quy mô lệnh mô phỏng trượt giá (HĐ):",
+    options=[10, 20, 30, 50, 75, 100],
+    value=20,
+)
 
 st.sidebar.markdown("---")
 st.sidebar.info(
-    "📌 **Đồ án Cuối kỳ:** Gói phần mềm ứng dụng tài chính 1\n"
-    "- **Mã Hợp đồng:** VN30F1M | **Cơ sở:** VN30\n"
-    "- **Hạ tầng cốt lõi:** VPBankS NEO API (Read-only)\n"
-    "- **Nguồn bổ trợ:** SSI FastConnect v3"
+    "📌 **Hạ tầng dữ liệu:**\n"
+    "- **Cốt lõi:** VPBankS NEO API (Read-only)\n"
+    "- **Bổ trợ:** SSI FastConnect v3\n"
+    "- **Múi giờ:** Asia/Ho_Chi_Minh (UTC+7)"
 )
 
-# 3. Chặng 1: Kiểm tra trạng thái NEO API & Tải dữ liệu kèm Resilience Audit
+with st.sidebar.expander("⚙️ Cài đặt nâng cao / Sandbox"):
+    sandbox_mode = st.toggle(
+        "Chế độ Sandbox (Dữ liệu mô phỏng 10 phiên)",
+        value=False,
+        help="Chỉ dùng để kiểm thử offline hoặc mô phỏng tình huống mất kết nối API.",
+    )
+    st.caption("Chỉ dùng để kiểm thử offline hoặc mô phỏng tình huống mất kết nối API.")
+
+# 3. Chặng 1: Kiểm tra trạng thái NEO API & Tải dữ liệu (Smart Auto-Fallback)
 neo_client = NeoApiClient()
 neo_live_df = pd.DataFrame()
-neo_status_msg = "Chờ kết nối / IP Whitelist"
-if "NEO API Live" in app_mode:
+is_live_connected = False
+if not sandbox_mode:
     fut_q = neo_client.get_market_quote(DEFAULT_FUTURE_SYMBOL)
     idx_q = neo_client.get_index_quote(DEFAULT_UNDERLYING_SYMBOL)
     tick = parse_neo_quotes_to_tick(fut_q, idx_q, DEFAULT_FUTURE_SYMBOL, DEFAULT_UNDERLYING_SYMBOL)
     if tick:
         neo_live_df = pd.DataFrame([tick])
-        neo_status_msg = "NEO API Live (OK)"
-    else:
-        neo_status_msg = f"NEO API Fallback ({neo_client.last_error or 'Chưa kết nối'})"
+        is_live_connected = True
 
 neo_health = neo_client.get_status()
-source_type = "real" if ("Thị trường Thật" in app_mode or "NEO API Live" in app_mode) else "sample"
-raw_df, is_real_data, resilience_log = load_market_data_with_audit(
-    source=source_type,
+source_type = "sample" if sandbox_mode else "real"
+fingerprint = get_real_data_fingerprint()
+raw_df, is_real_data, resilience_log = load_cached_market_data(
+    source_mode=source_type,
+    fingerprint=fingerprint,
     api_disconnects=neo_health["disconnect_count"],
 )
 
@@ -144,26 +163,121 @@ full_df["market_regime"] = classify_regime_series(
 )
 full_df["intraday_window"] = classify_intraday_window(full_df["timestamp"])
 
-# Chọn phiên & bộ lọc khung giờ
+# Chuẩn hóa cột thời gian UTC+7 để lọc Sáng / Chiều chính xác
+ts_vn = pd.to_datetime(full_df["timestamp_vn"] if "timestamp_vn" in full_df.columns else full_df["timestamp"])
+if ts_vn.dt.tz is None:
+    ts_vn = ts_vn.dt.tz_localize(TIMEZONE)
+else:
+    ts_vn = ts_vn.dt.tz_convert(TIMEZONE)
+full_df["_ts_vn"] = ts_vn
+
+# Lọc phạm vi phiên
 available_dates = sorted(full_df["session_date"].unique(), reverse=True)
-selected_date = st.sidebar.selectbox("Chọn Phiên Giao dịch:", available_dates, index=0)
-window_filter = st.sidebar.selectbox(
-    "Lọc Khung giờ Nội ngày:",
-    ["Toàn phiên", "Loại trừ ATO & ATC (Khớp liên tục)", "Phiên Sáng (09:15-11:30)", "Phiên Chiều (13:00-14:30)"],
-    index=0,
-)
+if session_view_mode == "Phiên gần nhất":
+    selected_dates = available_dates[:1]
+elif session_view_mode == "5 phiên gần nhất":
+    selected_dates = available_dates[:5]
+elif session_view_mode == "Chọn ngày cụ thể":
+    chosen_date = st.sidebar.selectbox("Chọn ngày giao dịch:", available_dates, index=0)
+    selected_dates = [chosen_date]
+else:
+    selected_dates = available_dates
 
-df_session = full_df[full_df["session_date"] == selected_date].copy()
-if window_filter == "Loại trừ ATO & ATC (Khớp liên tục)":
-    filtered = df_session[df_session["intraday_window"].isin(["Phiên Sáng (09:15-11:30)", "Phiên Chiều (13:00-14:30)"])]
-    if not filtered.empty:
-        df_session = filtered.copy()
-elif window_filter in ["Phiên Sáng (09:15-11:30)", "Phiên Chiều (13:00-14:30)"]:
-    filtered = df_session[df_session["intraday_window"] == window_filter]
-    if not filtered.empty:
-        df_session = filtered.copy()
+df_range = full_df[full_df["session_date"].isin(selected_dates)].copy()
 
-df_session = df_session.reset_index(drop=True)
+# ==================== CHẶNG 1: TOP STATUS BAR (FINTECH TERMINAL HEADER) ====================
+latest_global_ts = full_df["_ts_vn"].max() if not full_df.empty else None
+market_status = get_market_session_status(latest_ts=latest_global_ts, is_live_connected=is_live_connected)
+
+if sandbox_mode:
+    source_badge_text = "Nguồn: Sandbox (Mô phỏng 10 phiên)"
+    source_badge_bg = "rgba(59, 130, 246, 0.14)"
+    source_badge_fg = "#2563eb"
+elif is_live_connected:
+    source_badge_text = "Nguồn: NEO API (Live)"
+    source_badge_bg = "rgba(22, 163, 74, 0.14)"
+    source_badge_fg = "#16a34a"
+elif is_real_data:
+    source_badge_text = "Nguồn: SSI FastConnect (Fallback)"
+    source_badge_bg = "rgba(22, 163, 74, 0.14)"
+    source_badge_fg = "#15803d"
+else:
+    source_badge_text = "Nguồn: Sandbox (Auto-Fallback)"
+    source_badge_bg = "rgba(217, 119, 6, 0.14)"
+    source_badge_fg = "#d97706"
+
+h_col1, h_col2, h_col3, h_col4 = st.columns([4, 2, 2, 1])
+with h_col1:
+    st.markdown("### 🛡️ VN30 Basis & Liquidity Risk Monitor")
+    st.caption("Công cụ giám sát vi cấu trúc & rủi ro thanh khoản VN30F1M cho nghiên cứu định lượng (100% Read-only)")
+with h_col2:
+    st.markdown(
+        f"""<div style="margin-top: 8px; padding: 6px 10px; border-radius: 6px;
+        background-color: rgba(148,163,184,0.12); border: 1px solid {market_status['color']};
+        color: {market_status['color']}; font-weight: 600; font-size: 0.85rem; text-align: center;">
+        {market_status['label']}</div>""",
+        unsafe_allow_html=True,
+    )
+with h_col3:
+    st.markdown(
+        f"""<div style="margin-top: 8px; padding: 6px 10px; border-radius: 6px;
+        background-color: {source_badge_bg}; color: {source_badge_fg};
+        font-weight: 600; font-size: 0.85rem; text-align: center;">
+        {source_badge_text}</div>""",
+        unsafe_allow_html=True,
+    )
+with h_col4:
+    st.markdown("<div style='margin-top: 6px;'></div>", unsafe_allow_html=True)
+    if st.button("↻ Sync", use_container_width=True, help="Đồng bộ phiên mới nhất từ NEO API / SSI FastConnect"):
+        with st.spinner("Đang đồng bộ..."):
+            sync_res = sync_latest_sessions(force=True)
+            st.session_state["sync_info"] = sync_res
+            st.cache_data.clear()
+            st.rerun()
+
+if not sandbox_mode and not is_real_data:
+    st.warning("⚠️ Thư mục `data/real/` hiện đang trống — hệ thống tự động chuyển sang chế độ Sandbox mô phỏng để đảm bảo vận hành liên tục.")
+elif sandbox_mode:
+    st.info("🧪 **Đang bật Chế độ Sandbox:** Dữ liệu hiển thị là 10 phiên mô phỏng dùng cho kiểm thử offline.")
+
+sync_info = st.session_state.get("sync_info")
+if sync_info and sync_info.get("status") == "synced":
+    st.toast(sync_info.get("message", "Đã đồng bộ dữ liệu mới nhất."), icon="✅")
+
+# Bộ lọc khung giờ nội ngày (Segmented Control / Pills)
+session_options = ["Toàn phiên", "Phiên sáng (09:00–11:30)", "Phiên chiều (13:00–14:45)"]
+if hasattr(st, "segmented_control"):
+    window_filter = st.segmented_control(
+        "Khung giờ nội ngày (ICT):",
+        options=session_options,
+        default="Toàn phiên",
+    ) or "Toàn phiên"
+else:
+    window_filter = st.radio(
+        "Khung giờ nội ngày (ICT):",
+        options=session_options,
+        index=0,
+        horizontal=True,
+    )
+
+t_series = df_range["_ts_vn"].dt.time
+if window_filter == "Phiên sáng (09:00–11:30)":
+    df_session = df_range[(t_series >= dt_time(9, 0, 0)) & (t_series <= dt_time(11, 30, 0))].copy()
+elif window_filter == "Phiên chiều (13:00–14:45)":
+    df_session = df_range[(t_series >= dt_time(13, 0, 0)) & (t_series <= dt_time(14, 45, 0))].copy()
+else:
+    df_session = df_range.copy()
+
+st.markdown("---")
+
+if df_session.empty:
+    st.warning(
+        f"⚠️ Không có dữ liệu cho bộ lọc **{session_view_mode}** / **{window_filter}**. "
+        "Vui lòng chuyển sang **Toàn phiên** hoặc bấm **↻ Sync** để cập nhật."
+    )
+    st.stop()
+
+df_session = df_session.sort_values("_ts_vn").reset_index(drop=True)
 df_session["rolling_mean_basis"] = df_session["basis"].rolling(window=window_size, min_periods=1).mean()
 df_session["rolling_std_basis"] = df_session["basis"].rolling(window=window_size, min_periods=1).std().fillna(1.0)
 df_session["upper_2sigma"] = df_session["rolling_mean_basis"] + z_thresh * df_session["rolling_std_basis"]
@@ -183,28 +297,6 @@ risk_eval = evaluate_system_risk(
     z_threshold=z_thresh,
     obi_threshold=obi_thresh,
 )
-
-# ==================== CHẶNG 1: TRẠNG THÁI HỆ THỐNG & DỮ LIỆU ====================
-st.title("🛡️ VN30 Futures Basis & Liquidity Risk Monitor")
-st.caption("Data Journal Giám sát Độ lệch Phái sinh – Cơ sở, Chế độ Thị trường & Chi phí Trượt giá (100% Read-only)")
-
-h_col1, h_col2, h_col3, h_col4 = st.columns([2.2, 1.3, 1.2, 1.0])
-with h_col1:
-    st.write(f"🕒 **Cập nhật:** `{latest['timestamp']}` *(UTC+7)*")
-with h_col2:
-    if not neo_live_df.empty:
-        st.markdown("🟢 **Nguồn:** `NEO API Live (OK)`")
-    elif is_real_data:
-        st.markdown("🟢 **Nguồn:** `SSI Real Saved (Bổ trợ NEO)`")
-    else:
-        st.markdown("🔵 **Nguồn:** `10 Phiên Mô phỏng Kiểm chứng`")
-with h_col3:
-    fut_display = latest.get("futures_symbol", DEFAULT_FUTURE_SYMBOL)
-    st.markdown(f"🏷️ **Mã:** `{fut_display}` vs `{DEFAULT_UNDERLYING_SYMBOL}`")
-with h_col4:
-    st.markdown("🔒 **Chế độ:** `READ-ONLY`")
-
-st.markdown("---")
 
 # ==================== CHẶNG 2: CẢNH BÁO ƯU TIÊN & CHẾ ĐỘ THỊ TRƯỜNG ====================
 render_regime_banner(risk_eval)
@@ -250,7 +342,7 @@ with tab1:
     with sim_c1:
         sim_side = st.radio("Chiều lệnh giả định:", ["BUY", "SELL"], horizontal=True)
     with sim_c2:
-        sim_qty = st.select_slider("Quy mô (Hợp đồng):", options=[5, 10, 20, 50, 100], value=20)
+        sim_qty = st.select_slider("Quy mô (Hợp đồng):", options=[10, 20, 30, 50, 75, 100], value=default_sim_qty)
     sim_res = simulate_order_execution(
         side=sim_side,
         quantity=sim_qty,
@@ -274,7 +366,7 @@ with tab1:
         )
     st.caption(f"ℹ️ {sim_res['note']} *(Chỉ mô phỏng trên dữ liệu, tuyệt đối không phát sinh lệnh thật.)*")
 
-    scenarios_df = simulate_slippage_scenarios(latest, quantities=[5, 20, 50, 100], side=sim_side)
+    scenarios_df = simulate_slippage_scenarios(latest, quantities=[10, 20, 50, 100], side=sim_side)
     st.dataframe(scenarios_df, use_container_width=True, hide_index=True)
 
 # ----------------- TAB 2 -----------------
@@ -388,5 +480,5 @@ with tab4:
 
     ---
     > ⚠️ **Tuyên bố Miễn trừ Trách nhiệm Học thuật:**  
-    > Sản phẩm này là **công cụ phân tích học thuật** phục vụ môn học *Gói phần mềm ứng dụng cho tài chính 1*, vận hành 100% ở chế độ **chỉ đọc (Read-only)**. Mọi chỉ số, chế độ thị trường và ước tính trượt giá chỉ mang tính chất nghiên cứu khoa học, **không phải khuyến nghị đầu tư**.
+    > Công cụ phân tích vi cấu trúc phục vụ mục đích học thuật, không phải khuyến nghị đầu tư. Mọi chỉ số, chế độ thị trường và ước tính trượt giá chỉ mang tính chất nghiên cứu khoa học trong khuôn khổ môn học *Gói phần mềm ứng dụng cho tài chính 1*, vận hành 100% ở chế độ **chỉ đọc (Read-only)**.
     """)

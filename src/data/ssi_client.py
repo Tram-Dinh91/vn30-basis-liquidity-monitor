@@ -3,11 +3,13 @@ Module bổ trợ: Kết nối SSI FastConnect API v3 (qua thư viện chính th
 để lấy dữ liệu thị trường thật (nến 1 phút nội ngày của VN30 & HĐTL VN30F1M) và đối chiếu chéo.
 Được phép sử dụng theo quy định trang 1 của đề thi để tăng độ tin cậy và kiểm chứng.
 """
+import time
 import httpx
 import pandas as pd
-from typing import List, Optional, Tuple
-from datetime import datetime, timedelta
-from src.config import SSI_CONSUMER_ID, SSI_CONSUMER_SECRET
+from typing import List, Optional
+from datetime import datetime, timedelta, time as dt_time
+from zoneinfo import ZoneInfo
+from src.config import SSI_CONSUMER_ID, SSI_CONSUMER_SECRET, TIMEZONE
 
 
 def _patch_httpx_ssl():
@@ -97,12 +99,14 @@ class SsiFastConnectClient:
 
         md = self.data_client.market_data
 
-        # Kéo toàn bộ các trang (pagination) nến 1 phút
+        # Kéo toàn bộ các trang (pagination) nến 1 phút, tôn trọng rate limit <= 5 req/s
         def _fetch_all_pages(sym: str) -> List[dict]:
             rows = []
             page = 1
+            page_size = 1000
             while True:
-                bars = md.get_ohlc_1minute_historical(sym, from_str, to_str, page=page, size=1000)
+                time.sleep(0.22)
+                bars = md.get_ohlc_1minute_historical(sym, from_str, to_str, page=page, size=page_size)
                 if not bars:
                     break
                 for b in bars:
@@ -112,9 +116,9 @@ class SsiFastConnectClient:
                         "high": float(b.high_price),
                         "low": float(b.low_price),
                         "close": float(b.close_price),
-                        "volume": int(b.volume)
+                        "volume": int(b.volume),
                     })
-                if len(bars) < 1000:
+                if len(bars) < page_size:
                     break
                 page += 1
             return rows
@@ -125,26 +129,50 @@ class SsiFastConnectClient:
         if not rows_f or not rows_s:
             return pd.DataFrame()
 
-        df_f = pd.DataFrame(rows_f).drop_duplicates(subset=["timestamp"]).sort_values("timestamp")
-        df_s = pd.DataFrame(rows_s).drop_duplicates(subset=["timestamp"]).sort_values("timestamp")
+        vn_tz = ZoneInfo(TIMEZONE)
 
-        # Hợp nhất theo timestamp (inner join hoặc asof merge)
-        df_f["timestamp"] = pd.to_datetime(df_f["timestamp"])
-        df_s["timestamp"] = pd.to_datetime(df_s["timestamp"])
+        def _prepare_df(rows: List[dict]) -> pd.DataFrame:
+            df_part = pd.DataFrame(rows)
+            ts = pd.to_datetime(df_part["timestamp"])
+            if ts.dt.tz is None:
+                ts = ts.dt.tz_localize(vn_tz)
+            else:
+                ts = ts.dt.tz_convert(vn_tz)
+            df_part["timestamp_vn"] = ts
+            return (
+                df_part.drop_duplicates(subset=["timestamp_vn"])
+                .sort_values("timestamp_vn")
+                .reset_index(drop=True)
+            )
 
-        merged = pd.merge(
-            df_f[["timestamp", "close", "high", "low", "volume"]].rename(
+        df_f = _prepare_df(rows_f)
+        df_s = _prepare_df(rows_s)
+
+        # Dùng merge_asof để khớp giá gần nhất trong 60s theo UTC+7, tránh mất phiên sáng do lệch giây
+        merged = pd.merge_asof(
+            df_f[["timestamp_vn", "close", "high", "low", "volume"]].rename(
                 columns={"close": "futures_price", "high": "f_high", "low": "f_low", "volume": "matched_volume"}
             ),
-            df_s[["timestamp", "close"]].rename(columns={"close": "underlying_price"}),
-            on="timestamp",
-            how="inner"
-        ).sort_values("timestamp").reset_index(drop=True)
+            df_s[["timestamp_vn", "close"]].rename(columns={"close": "underlying_price"}),
+            on="timestamp_vn",
+            direction="backward",
+            tolerance=pd.Timedelta("60s"),
+        ).dropna(subset=["underlying_price"]).sort_values("timestamp_vn").reset_index(drop=True)
 
-        merged["session_date"] = merged["timestamp"].dt.strftime("%Y-%m-%d")
+        # Lọc đúng 2 khung giờ giao dịch Việt Nam (UTC+7): Sáng 09:00-11:30, Chiều 13:00-14:45
+        t_col = merged["timestamp_vn"].dt.time
+        in_morning = (t_col >= dt_time(9, 0, 0)) & (t_col <= dt_time(11, 30, 0))
+        in_afternoon = (t_col >= dt_time(13, 0, 0)) & (t_col <= dt_time(14, 45, 0))
+        merged = merged[in_morning | in_afternoon].reset_index(drop=True)
+
+        if merged.empty:
+            return pd.DataFrame()
+
+        merged["session_date"] = merged["timestamp_vn"].dt.strftime("%Y-%m-%d")
         merged["underlying_symbol"] = underlying_symbol
         merged["futures_symbol"] = futures_symbol
-        merged["timestamp"] = merged["timestamp"].dt.strftime("%Y-%m-%d %H:%M:%S")
+        merged["timestamp"] = merged["timestamp_vn"].dt.strftime("%Y-%m-%d %H:%M:%S")
+        merged = merged.drop(columns=["timestamp_vn"])
 
         # Ước lượng bước giá Bid/Ask cấp 1 từ biến động nội phút (do nến OHLC 1m không lưu snapshot sổ lệnh)
         # Khoảng bước giá tối thiểu trên sàn phái sinh là 0.1 điểm

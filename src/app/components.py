@@ -6,7 +6,30 @@ import streamlit as st
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import pandas as pd
+from datetime import datetime, time
+from zoneinfo import ZoneInfo
 from typing import Dict, Any
+
+VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+
+
+def get_market_session_status(latest_ts=None, is_live_connected: bool = False) -> dict:
+    """Xác định trạng thái phiên giao dịch Việt Nam (ICT / UTC+7) cho Terminal Header."""
+    now_vn = datetime.now(VN_TZ)
+    is_weekday = now_vn.weekday() < 5
+    t = now_vn.time()
+    in_morning = time(9, 0) <= t <= time(11, 30)
+    in_afternoon = time(13, 0) <= t <= time(14, 45)
+    is_trading_hours = is_weekday and (in_morning or in_afternoon)
+
+    ts_parsed = pd.to_datetime(latest_ts) if latest_ts is not None else None
+    ts_str = ts_parsed.strftime("%d/%m %H:%M ICT") if ts_parsed is not None and pd.notna(ts_parsed) else "N/A"
+
+    if is_trading_hours and is_live_connected:
+        return {"label": f"● LIVE · {ts_str}", "color": "#16a34a", "is_open": True}
+    if is_trading_hours and not is_live_connected:
+        return {"label": f"● DELAYED / CACHED · {ts_str}", "color": "#d97706", "is_open": True}
+    return {"label": f"◷ MARKET CLOSED · Cập nhật {ts_str}", "color": "#64748b", "is_open": False}
 
 
 def render_regime_banner(risk_eval: Dict[str, Any]):

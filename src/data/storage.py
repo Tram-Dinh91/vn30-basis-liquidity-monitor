@@ -9,8 +9,58 @@ Hỗ trợ:
 import pandas as pd
 from pathlib import Path
 from typing import Optional, List, Tuple, Union, Dict, Any
-from src.config import SAMPLE_DATA_DIR, REAL_DATA_DIR, CACHE_DIR, TIMEZONE
+from src.config import (
+    SAMPLE_DATA_DIR,
+    REAL_DATA_DIR,
+    CACHE_DIR,
+    TIMEZONE,
+    DEFAULT_FUTURE_SYMBOL,
+    DEFAULT_UNDERLYING_SYMBOL,
+)
 from src.data.generator import ensure_sample_data_exists
+
+
+def get_real_data_fingerprint() -> tuple:
+    """Trả về chữ ký (tên file, mtime, size) để tự động phá cache Streamlit khi có phiên mới."""
+    if not REAL_DATA_DIR.exists():
+        return ()
+    files = sorted(REAL_DATA_DIR.glob("*.parquet"))
+    return tuple((f.name, int(f.stat().st_mtime), f.stat().st_size) for f in files)
+
+
+def load_all_real_sessions() -> pd.DataFrame:
+    """Tự động quét, gộp toàn bộ file parquet trong data/real/, khử trùng lặp và chuẩn hóa UTC+7."""
+    if not REAL_DATA_DIR.exists():
+        return pd.DataFrame()
+    files = sorted(REAL_DATA_DIR.glob("*.parquet"))
+    if not files:
+        return pd.DataFrame()
+
+    dfs = [pd.read_parquet(f) for f in files]
+    dfs = [d for d in dfs if d is not None and not d.empty]
+    if not dfs:
+        return pd.DataFrame()
+
+    df = pd.concat(dfs, ignore_index=True)
+
+    # Chuẩn hóa mốc thời gian về Asia/Ho_Chi_Minh (UTC+7)
+    time_source_col = "timestamp_vn" if "timestamp_vn" in df.columns else "timestamp"
+    ts = pd.to_datetime(df[time_source_col])
+    if ts.dt.tz is None:
+        ts = ts.dt.tz_localize(TIMEZONE)
+    else:
+        ts = ts.dt.tz_convert(TIMEZONE)
+
+    df["timestamp_vn"] = ts
+    df["timestamp"] = ts.dt.strftime("%Y-%m-%d %H:%M:%S")
+    if "session_date" not in df.columns:
+        df["session_date"] = ts.dt.strftime("%Y-%m-%d")
+    else:
+        df["session_date"] = df["session_date"].fillna(ts.dt.strftime("%Y-%m-%d"))
+
+    df = df.drop_duplicates(subset=["timestamp_vn"], keep="last")
+    df = df.sort_values("timestamp_vn").reset_index(drop=True)
+    return df
 
 
 def get_available_sources() -> List[str]:
@@ -109,23 +159,29 @@ def load_market_data_with_audit(
     fallback_used = False
 
     if source == "real":
-        real_files = sorted(list(REAL_DATA_DIR.glob("*.parquet")) + list(REAL_DATA_DIR.glob("*.csv")), reverse=True)
-        if real_files:
-            file_path = real_files[0]
+        df_real_all = load_all_real_sessions()
+        if not df_real_all.empty:
+            df_raw = df_real_all
             is_real = True
         else:
-            file_path = ensure_sample_data_exists()
-            fallback_used = True
-    elif file_path is None or not Path(file_path).exists():
-        file_path = ensure_sample_data_exists()
-
-    path = Path(file_path)
-    if path.suffix == ".parquet":
-        df_raw = pd.read_parquet(path)
-    elif path.suffix == ".csv":
-        df_raw = pd.read_csv(path)
+            csv_files = sorted(list(REAL_DATA_DIR.glob("*.csv")), reverse=True)
+            if csv_files:
+                df_raw = pd.read_csv(csv_files[0])
+                is_real = True
+            else:
+                file_path = ensure_sample_data_exists()
+                df_raw = pd.read_parquet(file_path)
+                fallback_used = True
     else:
-        raise ValueError(f"Định dạng file không hỗ trợ: {path.suffix}")
+        if file_path is None or not Path(file_path).exists():
+            file_path = ensure_sample_data_exists()
+        path = Path(file_path)
+        if path.suffix == ".parquet":
+            df_raw = pd.read_parquet(path)
+        elif path.suffix == ".csv":
+            df_raw = pd.read_csv(path)
+        else:
+            raise ValueError(f"Định dạng file không hỗ trợ: {path.suffix}")
 
     resilience_log = audit_data_resilience(
         df_raw,
@@ -186,6 +242,99 @@ def save_real_ticks(df_ticks: pd.DataFrame, session_date: Optional[str] = None) 
         df_ticks.to_parquet(target_path, index=False)
 
     return target_path
+
+
+def sync_latest_sessions(force: bool = False) -> Dict[str, Any]:
+    """
+    Tự động kiểm tra và đồng bộ các phiên mới nhất vào data/real/:
+    1. Đọc ngày mới nhất (max_date) hiện có trong data/real/.
+    2. So sánh với ngày hiện tại theo giờ Việt Nam (UTC+7).
+    3. Nếu thiếu phiên mới (hoặc force=True): ưu tiên NEO API (nếu kết nối được & đúng IP whitelist),
+       tự động fallback sang SSI FastConnect; không crash khi offline.
+    """
+    existing_df = load_all_real_sessions()
+    now_vn = pd.Timestamp.now(tz=TIMEZONE)
+    today_vn = now_vn.date()
+
+    max_date = None
+    latest_ts = None
+    if not existing_df.empty and "timestamp_vn" in existing_df.columns:
+        latest_ts = existing_df["timestamp_vn"].max()
+        max_date = latest_ts.date() if pd.notna(latest_ts) else None
+
+    needs_sync = force or (max_date is None) or (max_date < today_vn)
+    if not needs_sync:
+        return {
+            "status": "up_to_date",
+            "source": "Local Cache (UTC+7)",
+            "latest_ts": latest_ts,
+            "message": f"Dữ liệu đã cập nhật đến {latest_ts.strftime('%d/%m/%Y %H:%M ICT')}.",
+        }
+
+    neo_ok = False
+    neo_error = None
+    try:
+        from src.neo_api.client import NeoApiClient, parse_neo_quotes_to_tick
+
+        neo_client = NeoApiClient()
+        if neo_client.authenticate():
+            fut_q = neo_client.get_market_quote(DEFAULT_FUTURE_SYMBOL)
+            idx_q = neo_client.get_index_quote(DEFAULT_UNDERLYING_SYMBOL)
+            tick = parse_neo_quotes_to_tick(fut_q, idx_q, DEFAULT_FUTURE_SYMBOL, DEFAULT_UNDERLYING_SYMBOL)
+            if tick:
+                save_real_ticks(pd.DataFrame([tick]), session_date=tick["session_date"].replace("-", ""))
+                neo_ok = True
+            else:
+                neo_error = neo_client.last_error or "NEO API không trả về quote hợp lệ."
+        else:
+            neo_error = neo_client.last_error or "Không thể xác thực NEO API."
+    except Exception as exc:
+        neo_error = f"{type(exc).__name__}: {exc}"
+
+    # Fallback sang SSI FastConnect để kéo đầy đủ nến 1m phiên mới nhất (hoặc khi NEO chưa whitelist IP)
+    ssi_res: Dict[str, Any] = {}
+    try:
+        from src.data.ssi_client import sync_latest_ssi_data
+
+        ssi_res = sync_latest_ssi_data(days=14)
+    except Exception as exc:
+        ssi_res = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    refreshed_df = load_all_real_sessions()
+    new_latest_ts = (
+        refreshed_df["timestamp_vn"].max()
+        if not refreshed_df.empty and "timestamp_vn" in refreshed_df.columns
+        else latest_ts
+    )
+
+    if neo_ok and ssi_res.get("success"):
+        return {
+            "status": "synced",
+            "source": "NEO API + SSI FastConnect",
+            "latest_ts": new_latest_ts,
+            "message": "Đã đồng bộ dữ liệu trực tiếp từ NEO API và bổ sung chuỗi nến 1m từ SSI.",
+        }
+    if neo_ok:
+        return {
+            "status": "synced",
+            "source": "NEO API",
+            "latest_ts": new_latest_ts,
+            "message": "Đã đồng bộ dữ liệu trực tiếp từ VPBankS NEO API.",
+        }
+    if ssi_res.get("success"):
+        return {
+            "status": "synced",
+            "source": "SSI FastConnect (Fallback)",
+            "latest_ts": new_latest_ts,
+            "message": f"NEO API chưa khả dụng ({neo_error}); đã tự động fallback sang SSI FastConnect.",
+        }
+
+    return {
+        "status": "offline_fallback",
+        "source": "Offline Cache" if new_latest_ts is not None else "Sandbox Fallback",
+        "latest_ts": new_latest_ts,
+        "message": f"Không thể đồng bộ trực tuyến (NEO: {neo_error}; SSI: {ssi_res.get('error', 'N/A')}). Đang dùng dữ liệu lưu cục bộ.",
+    }
 
 
 def save_live_cache_ticks(df_ticks: pd.DataFrame, filename: str = "live_cache.parquet") -> Path:
