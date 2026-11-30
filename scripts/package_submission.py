@@ -63,10 +63,10 @@ def create_submission_zip(mssv: str, hoten: str, output_dir: Path = None) -> Pat
                 rel_path = file_path.relative_to(BASE_DIR)
 
                 # Kiểm tra các điều kiện loại trừ
-                if file in EXCLUDE_FILES:
+                if file in EXCLUDE_FILES or (file.startswith(".env") and file != ".env.example"):
                     print(f"   🛡️ Đã loại trừ tệp nhạy cảm/cấm: {rel_path}")
                     continue
-                if file_path.suffix.lower() in EXCLUDE_EXTENSIONS:
+                if file_path.suffix.lower() in EXCLUDE_EXTENSIONS or file_path.suffix.lower() == ".token":
                     continue
                 if file.endswith(".zip"):
                     continue

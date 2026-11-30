@@ -1,17 +1,26 @@
 """
 Module đối chiếu chéo (Cross-Check) giữa nguồn dữ liệu cốt lõi VPBankS NEO API
 và nguồn dữ liệu bổ trợ SSI FastConnect.
-Giúp đo lường độ lệch giá, độ lệch Basis và độ trễ đồng bộ giữa hai nhà cung cấp.
+Giúp đo lường độ lệch giá, độ lệch Basis và độ trễ cập nhật timestamp giữa hai nhà cung cấp.
 """
 import pandas as pd
-import numpy as np
 from typing import Dict, Any, Optional
+from src.config import TIMEZONE
+
+
+def _extract_utc7_naive_ts(df: pd.DataFrame) -> pd.Series:
+    """Chuẩn hóa cột thời gian về múi giờ Asia/Ho_Chi_Minh (naive) để merge_asof đồng nhất."""
+    col = "timestamp_vn" if "timestamp_vn" in df.columns else "timestamp"
+    ts = pd.to_datetime(df[col])
+    if ts.dt.tz is not None:
+        ts = ts.dt.tz_convert(TIMEZONE).dt.tz_localize(None)
+    return ts
 
 
 def cross_check_sources(
     primary_df: Optional[pd.DataFrame],
     secondary_df: Optional[pd.DataFrame],
-    primary_name: str = "NEO API",
+    primary_name: str = "VPBankS NEO API",
     secondary_name: str = "SSI FastConnect",
     tolerance_seconds: int = 60,
 ) -> Dict[str, Any]:
@@ -25,7 +34,8 @@ def cross_check_sources(
             "primary_name": primary_name,
             "secondary_name": secondary_name,
             "matched_records": 0,
-            "message": f"Chưa có dữ liệu từ {primary_name} để đối chiếu (đang dùng {secondary_name} làm nguồn thị trường thật).",
+            "cross_check_status": "N/A",
+            "message": f"Chưa có dữ liệu từ {primary_name} để đối chiếu (đang dùng {secondary_name} làm nguồn bổ trợ).",
             "comparison_df": pd.DataFrame(),
         }
 
@@ -35,16 +45,17 @@ def cross_check_sources(
             "primary_name": primary_name,
             "secondary_name": secondary_name,
             "matched_records": 0,
+            "cross_check_status": "N/A",
             "message": f"Chưa có dữ liệu từ {secondary_name} để đối chiếu.",
             "comparison_df": pd.DataFrame(),
         }
 
     p = primary_df.copy()
     s = secondary_df.copy()
-    p["timestamp"] = pd.to_datetime(p["timestamp"])
-    s["timestamp"] = pd.to_datetime(s["timestamp"])
-    p = p.sort_values("timestamp").reset_index(drop=True)
-    s = s.sort_values("timestamp").reset_index(drop=True)
+    p["timestamp"] = _extract_utc7_naive_ts(p)
+    s["timestamp"] = _extract_utc7_naive_ts(s)
+    p = p.dropna(subset=["timestamp", "futures_price", "underlying_price"]).sort_values("timestamp").reset_index(drop=True)
+    s = s.dropna(subset=["timestamp", "futures_price", "underlying_price"]).sort_values("timestamp").reset_index(drop=True)
 
     p["basis_primary"] = p["futures_price"] - p["underlying_price"]
     s["basis_secondary"] = s["futures_price"] - s["underlying_price"]
@@ -68,6 +79,7 @@ def cross_check_sources(
             "primary_name": primary_name,
             "secondary_name": secondary_name,
             "matched_records": 0,
+            "cross_check_status": "NO_OVERLAP",
             "message": f"Không tìm thấy bản ghi trùng khớp trong ngưỡng ±{tolerance_seconds}s.",
             "comparison_df": pd.DataFrame(),
         }
@@ -77,6 +89,9 @@ def cross_check_sources(
     merged["basis_diff"] = merged["basis_primary"] - merged["basis_secondary"]
     merged["lag_seconds"] = (merged["timestamp"] - merged["timestamp_secondary"]).abs().dt.total_seconds()
 
+    mean_abs_basis_diff = round(float(merged["basis_diff"].abs().mean()), 4)
+    status = "PASS" if mean_abs_basis_diff <= 1.0 else "WARNING"
+
     return {
         "available": True,
         "primary_name": primary_name,
@@ -85,8 +100,11 @@ def cross_check_sources(
         "mean_abs_futures_diff": round(float(merged["futures_diff"].abs().mean()), 4),
         "max_abs_futures_diff": round(float(merged["futures_diff"].abs().max()), 4),
         "mean_abs_underlying_diff": round(float(merged["underlying_diff"].abs().mean()), 4),
-        "mean_abs_basis_diff": round(float(merged["basis_diff"].abs().mean()), 4),
+        "max_abs_underlying_diff": round(float(merged["underlying_diff"].abs().max()), 4),
+        "mean_abs_basis_diff": mean_abs_basis_diff,
+        "max_abs_basis_diff": round(float(merged["basis_diff"].abs().max()), 4),
         "mean_lag_seconds": round(float(merged["lag_seconds"].mean()), 2),
+        "cross_check_status": status,
         "message": f"Đã đối chiếu thành công {len(merged)} bản ghi giữa {primary_name} và {secondary_name}.",
         "comparison_df": merged,
     }

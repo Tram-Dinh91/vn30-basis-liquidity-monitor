@@ -32,6 +32,44 @@ def get_market_session_status(latest_ts=None, is_live_connected: bool = False) -
     return {"label": f"◷ MARKET CLOSED · Cập nhật {ts_str}", "color": "#64748b", "is_open": False}
 
 
+def get_primary_source_badge(
+    sandbox_mode: bool,
+    is_live_connected: bool,
+    has_neo_saved: bool,
+    is_real_data: bool,
+) -> Dict[str, str]:
+    """Trả về nhãn hiển thị nguồn dữ liệu trên Header Terminal."""
+    if sandbox_mode:
+        return {
+            "text": "Sandbox: Dữ liệu Mô phỏng (10 phiên)",
+            "bg": "rgba(59, 130, 246, 0.14)",
+            "fg": "#2563eb",
+        }
+    if is_live_connected:
+        return {
+            "text": "Primary: VPBankS NEO API (● LIVE)",
+            "bg": "rgba(22, 163, 74, 0.14)",
+            "fg": "#16a34a",
+        }
+    if has_neo_saved:
+        return {
+            "text": "Primary: VPBankS NEO API (Cached)",
+            "bg": "rgba(22, 163, 74, 0.14)",
+            "fg": "#15803d",
+        }
+    if is_real_data:
+        return {
+            "text": "Fallback: Cached Real Data (SSI)",
+            "bg": "rgba(217, 119, 6, 0.14)",
+            "fg": "#b45309",
+        }
+    return {
+        "text": "Fallback: Sandbox (Offline)",
+        "bg": "rgba(217, 119, 6, 0.14)",
+        "fg": "#d97706",
+    }
+
+
 def render_regime_banner(risk_eval: Dict[str, Any]):
     """Chặng 2: Thẻ tóm tắt Market Regime & Cảnh báo ưu tiên ngay đầu trang."""
     regime_color = risk_eval.get("regime_color", risk_eval["color"])

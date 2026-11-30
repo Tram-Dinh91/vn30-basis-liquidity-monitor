@@ -6,6 +6,7 @@ Hỗ trợ:
 - Đảm bảo múi giờ chuẩn Asia/Ho_Chi_Minh (UTC+7)
 - Ghi nhận Resilience Log trước khi làm sạch: NaN, trùng lặp, crossed book (Ask1 < Bid1), khối lượng âm
 """
+import json
 import pandas as pd
 from pathlib import Path
 from typing import Optional, List, Tuple, Union, Dict, Any
@@ -16,8 +17,53 @@ from src.config import (
     TIMEZONE,
     DEFAULT_FUTURE_SYMBOL,
     DEFAULT_UNDERLYING_SYMBOL,
+    RESILIENCE_LOG_PATH,
 )
 from src.data.generator import ensure_sample_data_exists
+
+
+def _infer_row_source(df: pd.DataFrame, file_name: str) -> pd.Series:
+    """Xác định nguồn dữ liệu từng dòng, ưu tiên nhận diện NEO_API và SSI_FASTCONNECT."""
+    default_src = "NEO_API" if "neo" in file_name.lower() else "SSI_FASTCONNECT"
+    if "source" in df.columns:
+        src = df["source"].fillna("").astype(str).str.strip()
+        if "data_source" in df.columns:
+            ds = df["data_source"].fillna("").astype(str).str.strip()
+            src = src.where(src != "", ds)
+        return src.where(src != "", default_src)
+    if "data_source" in df.columns:
+        ds = df["data_source"].fillna("").astype(str).str.strip()
+        return ds.where(ds != "", default_src)
+    return pd.Series([default_src] * len(df), index=df.index)
+
+
+def _normalize_session_df(df: pd.DataFrame, file_name: str = "") -> pd.DataFrame:
+    """Chuẩn hóa cột timestamp_vn (UTC+7), session_date và source cho một DataFrame."""
+    part = df.copy()
+    if "timestamp_vn" in part.columns and "timestamp" in part.columns:
+        raw_ts = part["timestamp_vn"].fillna(part["timestamp"])
+    elif "timestamp_vn" in part.columns:
+        raw_ts = part["timestamp_vn"]
+    else:
+        raw_ts = part["timestamp"]
+
+    ts = pd.to_datetime(raw_ts)
+    if ts.dt.tz is None:
+        ts = ts.dt.tz_localize(TIMEZONE)
+    else:
+        ts = ts.dt.tz_convert(TIMEZONE)
+
+    part["timestamp_vn"] = ts
+    part["timestamp"] = ts.dt.strftime("%Y-%m-%d %H:%M:%S")
+    if "session_date" not in part.columns:
+        part["session_date"] = ts.dt.strftime("%Y-%m-%d")
+    else:
+        part["session_date"] = part["session_date"].fillna(ts.dt.strftime("%Y-%m-%d"))
+
+    inferred_src = _infer_row_source(part, file_name)
+    part["source"] = inferred_src
+    part["data_source"] = inferred_src
+    return part
 
 
 def get_real_data_fingerprint() -> tuple:
@@ -29,38 +75,88 @@ def get_real_data_fingerprint() -> tuple:
 
 
 def load_all_real_sessions() -> pd.DataFrame:
-    """Tự động quét, gộp toàn bộ file parquet trong data/real/, khử trùng lặp và chuẩn hóa UTC+7."""
+    """
+    Tự động quét, gộp toàn bộ file parquet trong data/real/, chuẩn hóa UTC+7.
+    Khi trùng timestamp giữa nhiều nguồn, ưu tiên dữ liệu có source='NEO_API' làm nguồn chính.
+    """
     if not REAL_DATA_DIR.exists():
         return pd.DataFrame()
     files = sorted(REAL_DATA_DIR.glob("*.parquet"))
     if not files:
         return pd.DataFrame()
 
-    dfs = [pd.read_parquet(f) for f in files]
-    dfs = [d for d in dfs if d is not None and not d.empty]
+    dfs = []
+    for f in files:
+        d = pd.read_parquet(f)
+        if d is not None and not d.empty:
+            dfs.append(_normalize_session_df(d, f.name))
+
     if not dfs:
         return pd.DataFrame()
 
     df = pd.concat(dfs, ignore_index=True)
-
-    # Chuẩn hóa mốc thời gian về Asia/Ho_Chi_Minh (UTC+7)
-    time_source_col = "timestamp_vn" if "timestamp_vn" in df.columns else "timestamp"
-    ts = pd.to_datetime(df[time_source_col])
-    if ts.dt.tz is None:
-        ts = ts.dt.tz_localize(TIMEZONE)
-    else:
-        ts = ts.dt.tz_convert(TIMEZONE)
-
-    df["timestamp_vn"] = ts
-    df["timestamp"] = ts.dt.strftime("%Y-%m-%d %H:%M:%S")
-    if "session_date" not in df.columns:
-        df["session_date"] = ts.dt.strftime("%Y-%m-%d")
-    else:
-        df["session_date"] = df["session_date"].fillna(ts.dt.strftime("%Y-%m-%d"))
-
+    df["_source_priority"] = df["source"].map(lambda s: 2 if str(s).upper() == "NEO_API" else 1)
+    df = df.sort_values(["timestamp_vn", "_source_priority"])
     df = df.drop_duplicates(subset=["timestamp_vn"], keep="last")
-    df = df.sort_values("timestamp_vn").reset_index(drop=True)
+    df = df.drop(columns=["_source_priority"]).sort_values("timestamp_vn").reset_index(drop=True)
     return df
+
+
+def load_real_sessions_by_source() -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Đọc riêng dữ liệu đã lưu từ VPBankS NEO API (Primary) và SSI FastConnect (Secondary)
+    trong data/real/ phục vụ đối chiếu chéo.
+    """
+    if not REAL_DATA_DIR.exists():
+        return pd.DataFrame(), pd.DataFrame()
+    files = sorted(REAL_DATA_DIR.glob("*.parquet"))
+    if not files:
+        return pd.DataFrame(), pd.DataFrame()
+
+    dfs = []
+    for f in files:
+        d = pd.read_parquet(f)
+        if d is not None and not d.empty:
+            dfs.append(_normalize_session_df(d, f.name))
+
+    if not dfs:
+        return pd.DataFrame(), pd.DataFrame()
+
+    combined = pd.concat(dfs, ignore_index=True)
+    neo_df = (
+        combined[combined["source"].str.upper() == "NEO_API"]
+        .drop_duplicates(subset=["timestamp_vn"], keep="last")
+        .sort_values("timestamp_vn")
+        .reset_index(drop=True)
+    )
+    ssi_df = (
+        combined[combined["source"].str.upper() != "NEO_API"]
+        .drop_duplicates(subset=["timestamp_vn"], keep="last")
+        .sort_values("timestamp_vn")
+        .reset_index(drop=True)
+    )
+    return neo_df, ssi_df
+
+
+def load_resilience_events(limit: int = 50, log_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Đọc các sự kiện kết nối gần nhất từ data/real/resilience_log.jsonl."""
+    path = Path(log_path) if log_path else RESILIENCE_LOG_PATH
+    if not path.exists():
+        return []
+    events: List[Dict[str, Any]] = []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    events.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        return []
+    return events[-limit:]
 
 
 def get_available_sources() -> List[str]:
@@ -224,19 +320,26 @@ def load_market_data(
     return df_clean
 
 
-def save_real_ticks(df_ticks: pd.DataFrame, session_date: Optional[str] = None) -> Path:
+def save_real_ticks(
+    df_ticks: pd.DataFrame,
+    session_date: Optional[str] = None,
+    file_prefix: str = "vn30_neo",
+) -> Path:
     """
     Lưu trữ dữ liệu thật thu thập được từ NEO API (REST/WebSocket) vào thư mục data/real/.
+    Mặc định lưu theo từng phiên tại data/real/vn30_neo_YYYYMMDD.parquet.
     """
     REAL_DATA_DIR.mkdir(parents=True, exist_ok=True)
     if session_date is None:
         session_date = pd.Timestamp.now(tz=TIMEZONE).strftime("%Y%m%d")
 
-    target_path = REAL_DATA_DIR / f"vn30_real_{session_date}.parquet"
+    target_path = REAL_DATA_DIR / f"{file_prefix}_{session_date}.parquet"
 
     if target_path.exists():
         existing_df = pd.read_parquet(target_path)
-        combined = pd.concat([existing_df, df_ticks]).drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
+        combined = pd.concat([existing_df, df_ticks], ignore_index=True)
+        combined = combined.drop_duplicates(subset=["timestamp"], keep="last")
+        combined = combined.sort_values("timestamp").reset_index(drop=True)
         combined.to_parquet(target_path, index=False)
     else:
         df_ticks.to_parquet(target_path, index=False)
@@ -274,15 +377,19 @@ def sync_latest_sessions(force: bool = False) -> Dict[str, Any]:
     neo_ok = False
     neo_error = None
     try:
-        from src.neo_api.client import NeoApiClient, parse_neo_quotes_to_tick
+        from src.neo_api.client import NeoAPIClient, parse_neo_quotes_to_tick
 
-        neo_client = NeoApiClient()
+        neo_client = NeoAPIClient()
         if neo_client.authenticate():
             fut_q = neo_client.get_market_quote(DEFAULT_FUTURE_SYMBOL)
             idx_q = neo_client.get_index_quote(DEFAULT_UNDERLYING_SYMBOL)
             tick = parse_neo_quotes_to_tick(fut_q, idx_q, DEFAULT_FUTURE_SYMBOL, DEFAULT_UNDERLYING_SYMBOL)
             if tick:
-                save_real_ticks(pd.DataFrame([tick]), session_date=tick["session_date"].replace("-", ""))
+                save_real_ticks(
+                    pd.DataFrame([tick]),
+                    session_date=tick["session_date"].replace("-", ""),
+                    file_prefix="vn30_neo",
+                )
                 neo_ok = True
             else:
                 neo_error = neo_client.last_error or "NEO API không trả về quote hợp lệ."

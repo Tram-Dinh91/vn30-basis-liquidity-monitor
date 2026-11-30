@@ -28,9 +28,11 @@ from src.data.storage import (
     load_market_data_with_audit,
     get_real_data_fingerprint,
     sync_latest_sessions,
+    load_real_sessions_by_source,
+    load_resilience_events,
 )
 from src.data.cross_check import cross_check_sources
-from src.neo_api.client import NeoApiClient, parse_neo_quotes_to_tick
+from src.neo_api.client import NeoAPIClient, parse_neo_quotes_to_tick
 from src.finance.basis import (
     calculate_basis_series,
     calculate_z_score,
@@ -48,6 +50,7 @@ from src.analytics.metrics import (
 )
 from src.app.components import (
     get_market_session_status,
+    get_primary_source_badge,
     render_regime_banner,
     render_kpi_cards,
     render_basis_chart,
@@ -121,16 +124,19 @@ with st.sidebar.expander("⚙️ Cài đặt nâng cao / Sandbox"):
     st.caption("Chỉ dùng để kiểm thử offline hoặc mô phỏng tình huống mất kết nối API.")
 
 # 3. Chặng 1: Kiểm tra trạng thái NEO API & Tải dữ liệu (Smart Auto-Fallback)
-neo_client = NeoApiClient()
+neo_client = NeoAPIClient()
 neo_live_df = pd.DataFrame()
 is_live_connected = False
 if not sandbox_mode:
-    fut_q = neo_client.get_market_quote(DEFAULT_FUTURE_SYMBOL)
-    idx_q = neo_client.get_index_quote(DEFAULT_UNDERLYING_SYMBOL)
-    tick = parse_neo_quotes_to_tick(fut_q, idx_q, DEFAULT_FUTURE_SYMBOL, DEFAULT_UNDERLYING_SYMBOL)
-    if tick:
-        neo_live_df = pd.DataFrame([tick])
-        is_live_connected = True
+    try:
+        fut_q = neo_client.get_market_quote(DEFAULT_FUTURE_SYMBOL)
+        idx_q = neo_client.get_index_quote(DEFAULT_UNDERLYING_SYMBOL)
+        tick = parse_neo_quotes_to_tick(fut_q, idx_q, DEFAULT_FUTURE_SYMBOL, DEFAULT_UNDERLYING_SYMBOL)
+        if tick:
+            neo_live_df = pd.DataFrame([tick])
+            is_live_connected = True
+    except Exception:
+        is_live_connected = False
 
 neo_health = neo_client.get_status()
 source_type = "sample" if sandbox_mode else "real"
@@ -140,6 +146,8 @@ raw_df, is_real_data, resilience_log = load_cached_market_data(
     fingerprint=fingerprint,
     api_disconnects=neo_health["disconnect_count"],
 )
+neo_saved_df, ssi_saved_df = load_real_sessions_by_source() if is_real_data else (pd.DataFrame(), pd.DataFrame())
+has_neo_saved = not neo_saved_df.empty
 
 # Tính toán chỉ số trên toàn bộ chuỗi (phục vụ OOS validation & thống kê đa phiên)
 full_df = raw_df.copy()
@@ -188,23 +196,15 @@ df_range = full_df[full_df["session_date"].isin(selected_dates)].copy()
 # ==================== CHẶNG 1: TOP STATUS BAR (FINTECH TERMINAL HEADER) ====================
 latest_global_ts = full_df["_ts_vn"].max() if not full_df.empty else None
 market_status = get_market_session_status(latest_ts=latest_global_ts, is_live_connected=is_live_connected)
-
-if sandbox_mode:
-    source_badge_text = "Nguồn: Sandbox (Mô phỏng 10 phiên)"
-    source_badge_bg = "rgba(59, 130, 246, 0.14)"
-    source_badge_fg = "#2563eb"
-elif is_live_connected:
-    source_badge_text = "Nguồn: NEO API (Live)"
-    source_badge_bg = "rgba(22, 163, 74, 0.14)"
-    source_badge_fg = "#16a34a"
-elif is_real_data:
-    source_badge_text = "Nguồn: SSI FastConnect (Fallback)"
-    source_badge_bg = "rgba(22, 163, 74, 0.14)"
-    source_badge_fg = "#15803d"
-else:
-    source_badge_text = "Nguồn: Sandbox (Auto-Fallback)"
-    source_badge_bg = "rgba(217, 119, 6, 0.14)"
-    source_badge_fg = "#d97706"
+source_badge = get_primary_source_badge(
+    sandbox_mode=sandbox_mode,
+    is_live_connected=is_live_connected,
+    has_neo_saved=has_neo_saved,
+    is_real_data=is_real_data,
+)
+source_badge_text = source_badge["text"]
+source_badge_bg = source_badge["bg"]
+source_badge_fg = source_badge["fg"]
 
 h_col1, h_col2, h_col3, h_col4 = st.columns([4, 2, 2, 1])
 with h_col1:
@@ -237,6 +237,12 @@ with h_col4:
 
 if not sandbox_mode and not is_real_data:
     st.warning("⚠️ Thư mục `data/real/` hiện đang trống — hệ thống tự động chuyển sang chế độ Sandbox mô phỏng để đảm bảo vận hành liên tục.")
+elif not sandbox_mode and not is_live_connected and is_real_data:
+    err_detail = neo_health.get("last_error") or "Ngoài giờ giao dịch hoặc IP chưa Whitelist"
+    st.info(
+        f"ℹ️ **Graceful Fallback (Read-only):** NEO API chưa kết nối trực tiếp ({err_detail}). "
+        "Terminal đang hiển thị mượt mà dữ liệu thật gần nhất đã lưu trong `data/real/` (ICT UTC+7)."
+    )
 elif sandbox_mode:
     st.info("🧪 **Đang bật Chế độ Sandbox:** Dữ liệu hiển thị là 10 phiên mô phỏng dùng cho kiểm thử offline.")
 
@@ -439,7 +445,15 @@ with tab3:
         )
 
     st.markdown("#### Đối chiếu Chéo: VPBankS NEO API (Cốt lõi) vs SSI FastConnect (Bổ trợ)")
-    cc_res = cross_check_sources(neo_live_df, raw_df if is_real_data else None)
+    if not neo_live_df.empty and not neo_saved_df.empty:
+        neo_cc_df = pd.concat([neo_saved_df, neo_live_df], ignore_index=True)
+    elif not neo_live_df.empty:
+        neo_cc_df = neo_live_df
+    else:
+        neo_cc_df = neo_saved_df
+
+    ssi_cc_df = ssi_saved_df if not ssi_saved_df.empty else (raw_df if is_real_data else None)
+    cc_res = cross_check_sources(neo_cc_df, ssi_cc_df)
     if cc_res["available"]:
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Số bản ghi khớp", cc_res["matched_records"])
@@ -452,6 +466,11 @@ with tab3:
             f"(NEO API Client: `Read-only={neo_health['read_only']}`, `RateLimit={neo_health['rate_limit_rps']} req/s`, "
             f"`LastError={neo_health['last_error'] or 'None'}`)."
         )
+
+    resilience_events = load_resilience_events(limit=15)
+    if resilience_events:
+        with st.expander("📜 Nhật ký Sự cố Kết nối & Phục hồi NEO API (Resilience Log)", expanded=False):
+            st.dataframe(pd.DataFrame(resilience_events[::-1]), use_container_width=True, hide_index=True)
 
     st.markdown("#### Bảng Dữ liệu Nội ngày Đã Xử lý (50 bản ghi gần nhất)")
     st.dataframe(
