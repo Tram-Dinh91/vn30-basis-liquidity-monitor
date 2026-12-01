@@ -97,7 +97,16 @@ def test_sync_latest_sessions_offline_safe(tmp_path, monkeypatch):
 
 
 def test_get_market_session_status():
+    from src.app.components import THEME_TOKENS
+
     ts = pd.Timestamp("2026-11-30 14:45:00", tz="Asia/Ho_Chi_Minh")
-    status = get_market_session_status(latest_ts=ts, is_live_connected=False)
-    assert "30/11 14:45 ICT" in status["label"]
-    assert status["color"] in {"#16a34a", "#d97706", "#64748b"}
+    status_vi = get_market_session_status(latest_ts=ts, is_live_connected=False, lang="vi", theme="Dark")
+    assert status_vi["ts_label"] == "30/11 14:45 UTC+7"
+    assert isinstance(status_vi["label"], str) and len(status_vi["label"]) > 0
+    dark_tk = THEME_TOKENS["Dark"]
+    assert status_vi["color"] in {dark_tk["emerald"], dark_tk["amber"], dark_tk["text_muted"]}
+
+    status_en = get_market_session_status(latest_ts=ts, is_live_connected=False, lang="en", theme="Light")
+    assert status_en["ts_label"] == "30/11 14:45 UTC+7"
+    light_tk = THEME_TOKENS["Light"]
+    assert status_en["color"] in {light_tk["emerald"], light_tk["amber"], light_tk["text_muted"]}

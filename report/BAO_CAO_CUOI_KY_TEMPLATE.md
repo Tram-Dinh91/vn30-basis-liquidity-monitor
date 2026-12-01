@@ -5,9 +5,9 @@
 ### HỆ THỐNG GIÁM SÁT ĐỘ LỆCH PHÁI SINH – CƠ SỞ & RỦI RO THANH KHOẢN HỢP ĐỒNG TƯƠNG LAI VN30
 *(VN30 Futures Basis & Liquidity Risk Monitor)*
 
-* **Sinh viên thực hiện:** `[Họ và Tên Sinh Viên]`
-* **Mã số sinh viên:** `[MSSV]`
-* **Giảng viên hướng dẫn:** `[Tên Giảng Viên]`
+* **Sinh viên thực hiện:** Đinh Quỳnh Trâm
+* **Mã số sinh viên:** K244141702
+* **Giảng viên hướng dẫn:** Th.S Ngô Phú Thanh
 * **Khoa:** Tài chính – Ngân hàng, Trường Đại học Kinh tế – Luật (ĐHQG TP.HCM)
 * **Thời gian thực hiện:** Học kỳ 1, Năm học 2026 – 2027
 
@@ -74,9 +74,9 @@ Hệ thống tuân thủ chuỗi xử lý **5 lớp tích hợp xuyên suốt** 
 * **Chuẩn hóa thời gian & Làm sạch (`scripts/collect_live_data.py`):** Thu thập trong giờ giao dịch Việt Nam (**09:00–11:30** và **13:00–14:45** `Asia/Ho_Chi_Minh`, `UTC+7`), lọc bỏ `NaN`, khử trùng lặp `timestamp`, loại bỏ bản ghi có `ask_price_1 < bid_price_1` hoặc giá/khối lượng $\le 0$, lưu nối tiếp theo phiên vào `data/real/vn30_neo_YYYYMMDD.parquet` với nhãn `source="NEO_API"`.
 * **Ưu tiên nguồn dữ liệu (`src/data/storage.py`):** Khi quét động `data/real/*.parquet`, hệ thống tự động chuẩn hóa cột `timestamp_vn` (`UTC+7`) và ưu tiên giữ bản ghi `source="NEO_API"` làm nguồn chính nếu trùng mốc thời gian với `SSI_FASTCONNECT`.
 * **Hiện trạng dữ liệu đã tích lũy trong dự án:**
-  * **Nguồn bổ trợ (SSI FastConnect v3, `vn30_real_sessions.parquet`):** Đã thu thập **2.874 bản ghi** nến 1 phút qua **15 phiên giao dịch** (`2026-11-09` $\rightarrow$ `2026-11-30`), gồm `1.736` dòng phiên sáng (`09h–11h`) và `1.138` dòng phiên chiều (`13h–14h`).
-  * **Nguồn chính (VPBankS NEO API, `vn30_neo_YYYYMMDD.parquet`):** `[CẬP NHẬT SAU KHI CHẠY scripts/collect_live_data.py TRONG PHIÊN NGÀY MAI: số phiên, số tick L2 thu thập, thời gian chạy]`.
-  * **Bộ dữ liệu kiểm chứng Sandbox (`data_sample/vn30_futures_10sessions.parquet`):** **2.400 bản ghi** mô phỏng **10 phiên** (`2026-11-10` $\rightarrow$ `2026-11-23`), đầy đủ độ sâu L2 3 bước giá để kiểm chứng khi thị trường đóng cửa.
+  * **Nguồn dữ liệu thị trường thật (SSI FastConnect v3, `data/real/vn30_real_sessions.parquet`):** Đã thu thập **3.100 bản ghi** nến 1 phút qua **16 phiên giao dịch liên tiếp** (`2026-11-09` $\rightarrow$ `2026-12-01`), gồm `1.871` dòng phiên sáng (`09h–11h`) và `1.229` dòng phiên chiều (`13h–14h`).
+  * **Nguồn VPBankS NEO API & Nhật ký Sự cố (`data/real/resilience_log.jsonl`):** Đã kiểm chứng xác thực `POST https://external.vpbanks.com.vn/auth/token` thành công (`HTTP 200`, cấp JWT Token thật), đồng thời ghi nhận phản hồi `NEOINP000401` / `403` do tài khoản/IP chưa kích hoạt quyền NeoAPI trên máy chủ VPBankS; hệ thống tự động kích hoạt **Graceful Fallback** sang chuỗi dữ liệu thật đã lưu trong `data/real/`.
+  * **Bộ dữ liệu kiểm chứng Sandbox có L2 (`data_sample/vn30_futures_10sessions.parquet`):** **2.400 bản ghi** mô phỏng **10 phiên** (`2026-11-10` $\rightarrow$ `2026-11-23`), đầy đủ độ sâu L2 3 bước giá để kiểm chứng khi thị trường đóng cửa và đánh giá mô phỏng trượt giá L2 walk.
 
 ---
 
@@ -104,14 +104,14 @@ Hệ thống triển khai 6 trụ cột định lượng tách biệt hoàn toà
 
 ## 6. TRIỂN KHAI SẢN PHẨM & TRẢI NGHIỆM GIAO DIỆN (UI/UX)
 
-Giao diện `src/app/main.py` được thiết kế theo luồng **FinTech Terminal 4 chặng**:
-* **Header Terminal & Trạng thái Phiên:**
-  * Hiển thị rõ nguồn dữ liệu đang dùng (`Primary: VPBankS NEO API (● LIVE)` / `(Cached)` / `Fallback: Cached Real Data (SSI)` / `Fallback: Sandbox (Offline)`), đèn trạng thái thị trường (`● LIVE`, `● DELAYED / CACHED`, `◷ MARKET CLOSED`) và mốc cập nhật gần nhất theo giờ `ICT (UTC+7)`.
-  * Nút `↻ Sync` chủ động đồng bộ phiên mới nhất và chế độ `Sandbox` ở Sidebar để kiểm thử offline 24/7.
+Giao diện `src/app/main.py` (`components.py`, `i18n.py`) được thiết kế theo chuẩn **FinTech Terminal hiện đại** hỗ trợ **Dual-Theme (Dark / Light)** và **Song ngữ tức thì (VI / EN)**:
+* **Topbar Một Hàng & Trạng thái Phiên:**
+  * Hiển thị rõ nguồn dữ liệu đang dùng (`NEO API · LIVE` / `NEO API · CACHED` / `FALLBACK · SSI CACHED` / `SANDBOX · MÔ PHỎNG`), trạng thái phiên (`LIVE` / `CACHED` / `Ngoài giờ`) và mốc cập nhật gần nhất theo giờ `UTC+7`.
+  * Nút `↻ Đồng bộ` chủ động tải phiên mới nhất, cùng nút chuyển giao diện **Tối / Sáng**, **VI / EN** và Popover `⚙️ Cài đặt` (chỉnh ngưỡng $Z$-score, OBI, cửa sổ trượt, Spread shock, bật tắt Sandbox).
 * **4 Tab Chức năng:**
-  1. **Giám sát Nội ngày & Mô phỏng Trượt giá:** 4 thẻ KPI, Banner Market Regime, biểu đồ 2 trục Plotly (VN30 vs VN30F1M và Basis $\pm 2\sigma$), tháp sổ lệnh 3 bước giá và bảng kịch bản trượt giá giả định (`10, 20, 50, 100` HĐ).
-  2. **Kiểm chứng Ngoài mẫu & Thống kê Đa phiên:** Kết quả Train/Test `70/30`, bảng phân tách khung giờ `ATO/ATC` vs khớp liên tục, biểu đồ phân tán Spread vs $|\Delta P|$ và bảng thống kê mô tả.
-  3. **Đối chiếu NEO/SSI & Nhật ký Sự cố:** Kiểm toán chất lượng dữ liệu thô (`NaN`, trùng lặp, `Ask1 < Bid1`, `zero_l2_depth_count`), bảng đối chiếu chéo `cross_check_sources` (độ lệch giá HĐTL, Basis, độ trễ đồng bộ) và log sự cố kết nối từ `resilience_log.jsonl`.
+  1. **Giám sát Nội ngày & Mô phỏng Trượt giá:** 4 thẻ KPI, Banner Market Regime, biểu đồ 2 trục Plotly (hỗ trợ nút `⤢ Phóng to` toàn màn hình), tháp sổ lệnh 3 bước giá dạng bảng trực quan và bộ mô phỏng trượt giá giả định (`10, 20, 30, 50, 75, 100` HĐ).
+  2. **Kiểm chứng Ngoài mẫu & Thống kê:** Kết quả Train/Test `70/30`, bảng phân tách khung giờ `ATO/ATC` vs khớp lệnh liên tục, biểu đồ phân tán Spread vs $|\Delta P|$ và bảng thống kê mô tả.
+  3. **Đối chiếu NEO/SSI & Nhật ký Sự cố:** Kiểm toán chất lượng dữ liệu thô (`NaN`, trùng lặp, `Ask1 < Bid1`, `zero_l2_depth_count`), kết quả đối chiếu chéo `cross_check_sources` và bảng nhật ký sự cố thực tế đọc từ `data/real/resilience_log.jsonl`.
   4. **Phương pháp, Giới hạn & Miễn trừ:** Minh bạch công thức, giới hạn dữ liệu và tuyên bố miễn trừ trách nhiệm học thuật.
 
 ---
@@ -128,32 +128,32 @@ Toàn bộ bộ kiểm thử tự động đạt **37/37 PASSED (100%)** (chạy
 * `tests/test_storage.py` (7 tests): sinh dữ liệu mẫu, kiểm toán anomaly (`Ask < Bid`, khối lượng âm, `NaN`, trùng lặp), `get_real_data_fingerprint`, `load_all_real_sessions`, `sync_latest_sessions` offline-safe, `get_market_session_status`.
 * `tests/test_neo_and_crosscheck.py` (10 tests): xác thực `POST /auth/token` & chèn header `Authorization: Bearer` + `x-device`/`x-devicetype`, auto-refresh trước 15 phút & retry đúng 1 lần khi `401`, `RateLimiter <= 5 RPS`, xử lý an toàn `403`/`429`/`ConnectionError`, parse giá `"ATO"`/`"ATC"`, `clean_real_ticks_df` & khung giờ giao dịch VN, ưu tiên `NEO_API` trong `storage.py`, WebSocket auth/subscribe/exponential backoff và `cross_check_sources`.
 
-### 7.2. Kết quả Thực nghiệm Hiện tại (Đo trực tiếp trên Dữ liệu Dự án)
+### 7.2. Kết quả Thực nghiệm (Đo trực tiếp trên Dữ liệu Dự án)
 
-#### A. Dữ liệu Thị trường Thật đã lưu (`data/real/vn30_real_sessions.parquet` — 15 phiên SSI 1m, 2.874 bản ghi)
-* **Kiểm toán chất lượng:** `missing_values_count = 0`, `duplicate_timestamps_count = 0`, `crossed_book_count = 0`, `negative_volume_count = 0`, trạng thái `GOOD` (`zero_l2_depth_count = 2.874` do đặc thù nến OHLC 1m).
+#### A. Dữ liệu Thị trường Thật (`data/real/vn30_real_sessions.parquet` — 16 phiên SSI 1m, 3.100 bản ghi)
+* **Phạm vi thời gian:** `2026-11-09 09:15:00+07:00` $\rightarrow$ `2026-12-01 14:45:00+07:00` (`1.871` dòng phiên sáng + `1.229` dòng phiên chiều).
+* **Kiểm toán chất lượng:** `missing_values_count = 0`, `duplicate_timestamps_count = 0`, `crossed_book_count = 0`, `negative_volume_count = 0`, trạng thái `GOOD` (`zero_l2_depth_count = 3.100` do đặc thù nến OHLC 1m).
 * **Thống kê mô tả (`basis` & `relative_spread`):**
 
 | Chỉ số | Số lượng | Mean | Std | Min | 25% | Median | 75% | Max |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `basis` (điểm) | 2.874 | -0.6050 | 3.3498 | -16.5500 | -2.2300 | -0.0500 | 1.7000 | 9.7000 |
-| `relative_spread` (%) | 2.874 | 0.0111 | 0.0002 | 0.0107 | 0.0109 | 0.0111 | 0.0113 | 0.0115 |
+| `basis` (điểm) | 3.100 | -0.6350 | 3.2855 | -16.5500 | -2.2400 | -0.1150 | 1.6225 | 9.7000 |
+| `relative_spread` (%) | 3.100 | 0.0111 | 0.0002 | 0.0107 | 0.0109 | 0.0112 | 0.0113 | 0.0115 |
 
 * **Kiểm chứng Ngoài mẫu (`split_ratio = 0.7`, `window = 20`, `z_threshold = 2.0`, `horizon_bars = 5`):**
-  * Tập Train / Test: **2.011 / 863** bản ghi | Ngưỡng Spread P95 (Train): `0.0113%`.
-  * Số tín hiệu cực trị $|Z| \ge 2.0$ trên tập Test: **61 tín hiệu** | Tỷ lệ hội tụ chung: **63.9%**.
-  * Tách khung giờ nhiễu: Khớp lệnh liên tục **44.4%** so với khung nhiễu ATO/ATC/thanh khoản mỏng **72.1%**.
+  * Tập Train / Test: **2.170 / 930** bản ghi | Ngưỡng Spread P95 (Train): `0.0113%`.
+  * Số tín hiệu cực trị $|Z| \ge 2.0$ trên tập Test: **67 tín hiệu** | Tỷ lệ hội tụ chung: **70.1%**.
+  * Tách khung giờ nhiễu: Khớp lệnh liên tục **64.3%** so với khung nhiễu ATO/ATC/thanh khoản mỏng **71.7%**.
 
 #### B. Dữ liệu Kiểm chứng Sandbox có Đầy đủ Độ sâu L2 (`data_sample/vn30_futures_10sessions.parquet` — 10 phiên, 2.400 bản ghi)
 * **Thống kê mô tả:** `basis` Mean `1.2027` (Std `9.1426`, Min `-7.9300`, Max `29.3100`); `relative_spread` Mean `0.0162%` (Max `0.0799%`); `obi` Mean `0.0039` (Std `0.3035`, Min `-0.8133`, Max `0.8584`).
 * **Kiểm chứng Ngoài mẫu (`70/30`):** Train / Test **1.680 / 720** | Ngưỡng Spread P95 (Train): `0.016%` | **86 tín hiệu** | Tỷ lệ hội tụ chung **45.3%** (Khớp liên tục **42.1%**, Nhiễu **70.0%**).
 
-#### C. Kết quả Chạy Thực tế VPBankS NEO API & Đối chiếu Chéo *(Điền sau khi chạy phiên live)*
-* **Kiểm tra kết nối (`scripts/test_neo_connection.py`):** `[CHỜ ĐIỀN: HTTP 200 OK, TTL 10.800s, mã HĐTL thực tế đã ánh xạ]`
-* **Thu thập phiên live (`scripts/collect_live_data.py` -> `vn30_neo_YYYYMMDD.parquet`):** `[CHỜ ĐIỀN: Số tick thu thập, trạng thái độ sâu L2 3 bước giá, Resilience Log]`
-* **Đối chiếu chéo NEO API vs SSI FastConnect (Tab 3):** `[CHỜ ĐIỀN: matched_records, mean_abs_futures_diff, mean_abs_basis_diff, mean_lag_seconds]`
+#### C. Bằng chứng Kết nối Thực tế NEO API & Cơ chế Phục hồi (Resilience Log)
+* **Kiểm tra xác thực (`scripts/test_neo_connection.py`):** Gọi `POST https://external.vpbanks.com.vn/auth/token` thành công (**HTTP 200**), nhận JWT Bearer Token hợp lệ.
+* **Xử lý giới hạn quyền/IP & Graceful Fallback:** Khi gọi endpoint thị trường `neoapi.vpbanks.com.vn/neo-api`, máy chủ trả mã `NEOINP000401` / `403` do tài khoản chưa kích hoạt quyền NeoAPI trên server; toàn bộ sự cố được ghi lại tự động trong `data/real/resilience_log.jsonl` và hệ thống chuyển mượt sang nguồn dữ liệu thị trường thật đã lưu (`3.100` bản ghi, 16 phiên) mà không làm gián đoạn giao diện người dùng.
 
-*(Chèn ảnh chụp màn hình Terminal chạy `test_neo_connection.py`, `collect_live_data.py` và 4 Tab của Streamlit Dashboard tại đây)*
+*(Chèn ảnh chụp màn hình: kết quả `pytest` 37/37, terminal chạy `test_neo_connection.py`, và giao diện Dark/Light 4 Tab của Streamlit Dashboard tại đây)*
 
 ---
 
